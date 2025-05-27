@@ -17,7 +17,6 @@ public class ScannerScale extends CordovaPlugin {
 
     private static final String LOG_TAG = "ScannerScale";
     private ScannerScaleInterface scannerScale = null;
-
     private CallbackContext callback = null;
     
     @Override
@@ -61,19 +60,17 @@ public class ScannerScale extends CordovaPlugin {
     }
 
     private void init(String scaleType, CallbackContext callbackContext) {
-        if (
-            scannerScale == null || 
-            (scannerScale instanceof Star && !"Star".equals(scaleType)) || 
-            (scannerScale instanceof Zebra && !"Zebra".equals(scaleType))
-        ) {
-            if ("Star".equals(scaleType)) {
-                scannerScale = new Star(this);
-            } else if ("Zebra".equals(scaleType)) {
-                scannerScale = new Zebra(this);
-            } else {
-                callbackContext.error("Unsupported scanner type: " + scaleType);
-                return;
-            }
+        Log.d(LOG_TAG, "init called with scaleType: " + scaleType);
+        // Clean up existing instance if it exists
+        cleanup();
+        
+        if ("Star".equals(scaleType)) {
+            scannerScale = new Star(this);
+        } else if ("Zebra".equals(scaleType)) {
+            scannerScale = new Zebra(this);
+        } else {
+            callbackContext.error("Unsupported scanner type: " + scaleType);
+            return;
         }
 
         // Initialize the scannerScale
@@ -87,14 +84,70 @@ public class ScannerScale extends CordovaPlugin {
     }
     
     protected void clearCallback() {
-        this.callback = null;
+        Log.d(LOG_TAG, "clearCallback called");
+        if (this.callback != null) {
+            try {
+                PluginResult result = new PluginResult(PluginResult.Status.NO_RESULT);
+                result.setKeepCallback(false);
+                this.callback.sendPluginResult(result);
+            } catch (Exception e) {
+                Log.e(LOG_TAG, "Error clearing callback", e);
+            } finally {
+                this.callback = null;
+            }
+        }
     }
 
     protected void broadcastEvent(JSONObject result) {
+        Log.d(LOG_TAG, "broadcastEvent called");
         if (this.callback != null) {
-            PluginResult pluginResult = new PluginResult(PluginResult.Status.OK, result);
-            pluginResult.setKeepCallback(true);
-            this.callback.sendPluginResult(pluginResult);
+            try {
+                PluginResult pluginResult = new PluginResult(PluginResult.Status.OK, result);
+                pluginResult.setKeepCallback(true);
+                this.callback.sendPluginResult(pluginResult);
+                Log.d(LOG_TAG, "broadcastEvent sent");
+            } catch (Exception e) {
+                Log.e(LOG_TAG, "Error broadcasting event", e);
+                clearCallback(); // Clear callback on error to prevent further issues
+            }
         }
+    }
+
+    @Override
+    public void onDestroy() {
+        Log.d(LOG_TAG, "onDestroy called");
+        cleanup();
+        super.onDestroy();
+    }
+
+    @Override
+    public void onReset() {
+        Log.d(LOG_TAG, "onReset called");
+        cleanup();
+        super.onReset();
+    }
+
+    @Override
+    public void onPause(boolean multitasking) {
+        Log.d(LOG_TAG, "onPause called");
+        cleanup();
+        super.onPause(multitasking);
+    }
+
+    private void cleanup() {
+        Log.d(LOG_TAG, "Cleaning up resources");
+        if (scannerScale != null) {
+            try {
+                if (scannerScale.isConnected()) {
+                    scannerScale.disconnect(new CallbackContext("", null));
+                }
+                scannerScale.cleanup();
+            } catch (Exception e) {
+                Log.e(LOG_TAG, "Error during cleanup", e);
+            } finally {
+                scannerScale = null;
+            }
+        }
+        clearCallback();
     }
 }

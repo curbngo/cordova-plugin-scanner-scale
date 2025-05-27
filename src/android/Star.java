@@ -32,6 +32,8 @@ public class Star implements ScannerScaleInterface {
     private Scale mScale;
     private boolean mScaleIsConnected;
     private ScannerScale scannerScale;
+    private Handler mainHandler;
+    private Handler timeoutHandler;
 
     private Double lastWeight = null;
     private String lastUnit = null;
@@ -41,6 +43,8 @@ public class Star implements ScannerScaleInterface {
 
     public Star(ScannerScale scannerScale) {
         this.scannerScale = scannerScale;
+        this.mainHandler = new Handler(Looper.getMainLooper());
+        this.timeoutHandler = new Handler(Looper.getMainLooper());
         Log.d(LOG_TAG, "Star instance created: " + this);
     }
 
@@ -57,21 +61,23 @@ public class Star implements ScannerScaleInterface {
     public void startDiscovery(CallbackContext callbackContext) {
         Log.d(LOG_TAG, "discover");
         stopDiscovery();
-        scannerScale.cordova.getActivity().runOnUiThread(new Runnable() {
+        mainHandler.post(new Runnable() {
             public void run() {
                 Log.d(LOG_TAG, "discover on UI thread");
                 if (mStarDeviceManager == null) {
-                    mStarDeviceManager = new StarDeviceManager(scannerScale.cordova.getActivity(), StarDeviceManager.InterfaceType.BluetoothLowEnergy);
+                    mStarDeviceManager = new StarDeviceManager(scannerScale.cordova.getActivity().getApplicationContext(), StarDeviceManager.InterfaceType.BluetoothLowEnergy);
                 }
                 mStarDeviceManager.scanForScales(new StarDeviceManagerCallback() {
                     @Override
                     public void onDiscoverScale(@NonNull ConnectionInfo connectionInfo) {
                         JSONObject jsonInfo = getDeviceInfo(connectionInfo);
+                        Log.d(LOG_TAG, "jsonInfo: " + jsonInfo.toString());
                         try {
                             jsonInfo.put("update_type", "discovery_update");
                         } catch (JSONException e) {
                             Log.e(LOG_TAG, e.getMessage(), e);
                         }
+                        Log.d(LOG_TAG, "broadcastEvent called in onDiscoverScale");
                         scannerScale.broadcastEvent(jsonInfo);
                     }
                 });
@@ -89,9 +95,7 @@ public class Star implements ScannerScaleInterface {
 
     public void stopDiscovery(CallbackContext callbackContext) {
         Log.d(LOG_TAG, "stopDiscovery with callback");
-        if (mStarDeviceManager != null) {
-            mStarDeviceManager.stopScan();
-        }
+        stopDiscovery();
         callbackContext.success();
     }
 
@@ -100,67 +104,69 @@ public class Star implements ScannerScaleInterface {
         lastWeight = null;
         lastUnit = null;
         lastScaleDataJson = null;
-        scannerScale.cordova.getActivity().runOnUiThread(new Runnable() {
+        
+        mainHandler.post(new Runnable() {
             public void run() {
                 Log.d(LOG_TAG, "connect on UI thread");
                 if (isConnected()) {
                     Log.d(LOG_TAG, "Scale already connected");
                     callbackContext.success();
-                } else {
-                    Log.d(LOG_TAG, "Starting device connection to " + id);
-                    ConnectionInfo connectionInfo = new ConnectionInfo.Builder()
-                            .setBleInfo(id)
-                            .build();
-
-                    if (mStarDeviceManager == null) {
-                        mStarDeviceManager = new StarDeviceManager(scannerScale.cordova.getActivity(), StarDeviceManager.InterfaceType.BluetoothLowEnergy);
-                    }
-                    mScale = mStarDeviceManager.createScale(connectionInfo);
-
-                    final Handler timeoutHandler = new Handler();
-                    final Runnable timeoutRunnable = new Runnable() {
-                        @Override
-                        public void run() {
-                            if (!mScaleIsConnected) {
-                                Log.d(LOG_TAG, "Connection timeout. Failing callback.");
-                                callbackContext.error("Connection timeout.");
-                            }
-                        }
-                    };
-
-                    timeoutHandler.postDelayed(timeoutRunnable, CONNECTION_TIMEOUT_MS);
-
-                    mScaleIsConnected = false;
-                    mScale.connect(new ScaleCallback() {
-                        @Override
-                        public void onConnect(Scale scale, int status) {
-                            Log.d(LOG_TAG, "ScaleCallback onConnect");
-                            timeoutHandler.removeCallbacks(timeoutRunnable);
-                            stopDiscovery();
-                            if (status == Scale.CONNECT_SUCCESS) {
-                                mScaleIsConnected = true;
-                                mScale.updateOutputConditionSetting(ScaleOutputConditionSetting.ContinuousOutputAtStableTimes);
-                                Log.d(LOG_TAG, "Connection successful, sending success callback.");
-                                callbackContext.success();
-                            } else {
-                                callbackContext.error("Connection failed with status: " + getConnectionStatus(status));
-                            }
-                        }
-
-                        @Override
-                        public void onReadScaleData(Scale scale, ScaleData scaleData) {
-                            handleScaleData(scaleData);
-                        }
-
-                        @Override
-                        public void onDisconnect(Scale scale, int status) {
-                            Log.d(LOG_TAG, "ScaleCallback onDisconnect");
-                            mScale = null;
-                            mScaleIsConnected = false;
-                            sendDisconnectionUpdate(scale, status);
-                        }
-                    });
+                    return;
                 }
+
+                Log.d(LOG_TAG, "Starting device connection to " + id);
+                ConnectionInfo connectionInfo = new ConnectionInfo.Builder()
+                        .setBleInfo(id)
+                        .build();
+
+                if (mStarDeviceManager == null) {
+                    mStarDeviceManager = new StarDeviceManager(scannerScale.cordova.getActivity().getApplicationContext(), StarDeviceManager.InterfaceType.BluetoothLowEnergy);
+                }
+                mScale = mStarDeviceManager.createScale(connectionInfo);
+
+                final Runnable timeoutRunnable = new Runnable() {
+                    @Override
+                    public void run() {
+                        if (!mScaleIsConnected) {
+                            Log.d(LOG_TAG, "Connection timeout. Failing callback.");
+                            callbackContext.error("Connection timeout.");
+                            cleanup();
+                        }
+                    }
+                };
+
+                timeoutHandler.postDelayed(timeoutRunnable, CONNECTION_TIMEOUT_MS);
+
+                mScaleIsConnected = false;
+                mScale.connect(new ScaleCallback() {
+                    @Override
+                    public void onConnect(Scale scale, int status) {
+                        Log.d(LOG_TAG, "ScaleCallback onConnect");
+                        timeoutHandler.removeCallbacks(timeoutRunnable);
+                        stopDiscovery();
+                        if (status == Scale.CONNECT_SUCCESS) {
+                            mScaleIsConnected = true;
+                            mScale.updateOutputConditionSetting(ScaleOutputConditionSetting.ContinuousOutputAtStableTimes);
+                            Log.d(LOG_TAG, "Connection successful, sending success callback.");
+                            callbackContext.success();
+                        } else {
+                            callbackContext.error("Connection failed with status: " + getConnectionStatus(status));
+                            cleanup();
+                        }
+                    }
+
+                    @Override
+                    public void onReadScaleData(Scale scale, ScaleData scaleData) {
+                        handleScaleData(scaleData);
+                    }
+
+                    @Override
+                    public void onDisconnect(Scale scale, int status) {
+                        Log.d(LOG_TAG, "ScaleCallback onDisconnect");
+                        cleanup();
+                        sendDisconnectionUpdate(scale, status);
+                    }
+                });
             }
         });
     }
@@ -195,10 +201,7 @@ public class Star implements ScannerScaleInterface {
 
     public void disconnect(CallbackContext callbackContext) {
         Log.d(LOG_TAG, "disconnect");
-        if (isConnected()) {
-            mScale.disconnect(); 
-        }
-        mScaleIsConnected = false;
+        cleanup();
         callbackContext.success();
     }
 
@@ -333,5 +336,85 @@ public class Star implements ScannerScaleInterface {
 
     public void beep(int code, CallbackContext callbackContext) {
         callbackContext.success();
+    }
+
+    public void cleanup() {
+        Log.d(LOG_TAG, "Cleaning up Star resources");
+        if (mScale != null) {
+            try {
+                if (mScaleIsConnected) {
+                    mScale.disconnect();
+                }
+            } catch (Exception e) {
+                Log.e(LOG_TAG, "Error disconnecting scale", e);
+            } finally {
+                mScale = null;
+                mScaleIsConnected = false;
+            }
+        }
+        
+        if (mStarDeviceManager != null) {
+            try {
+                mStarDeviceManager.stopScan();
+            } catch (Exception e) {
+                Log.e(LOG_TAG, "Error stopping scan", e);
+            } finally {
+                mStarDeviceManager = null;
+            }
+        }
+
+        if (timeoutHandler != null) {
+            timeoutHandler.removeCallbacksAndMessages(null);
+        }
+
+        if (mainHandler != null) {
+            mainHandler.removeCallbacksAndMessages(null);
+        }
+
+        lastWeight = null;
+        lastUnit = null;
+        lastScaleDataJson = null;
+        listeningForWeight = false;
+    }
+
+    @Override
+    public void onPause() {
+        Log.d(LOG_TAG, "onPause called");
+        // Stop discovery and disconnect to pause Bluetooth activity
+        stopDiscovery();
+        if (isConnected()) {
+            try {
+                mScale.disconnect();
+                mScaleIsConnected = false;
+            } catch (Exception e) {
+                Log.e(LOG_TAG, "Error disconnecting scale in onPause", e);
+            }
+        }
+        // Clear any pending handlers
+        if (timeoutHandler != null) {
+            timeoutHandler.removeCallbacksAndMessages(null);
+        }
+        if (mainHandler != null) {
+            mainHandler.removeCallbacksAndMessages(null);
+        }
+    }
+
+    @Override
+    public void onReset() {
+        Log.d(LOG_TAG, "onReset called");
+        // Perform a full cleanup to reset internal state
+        cleanup();
+        // Reset all state variables
+        lastWeight = null;
+        lastUnit = null;
+        lastScaleDataJson = null;
+        listeningForWeight = false;
+        mScaleIsConnected = false;
+    }
+
+    @Override
+    protected void finalize() throws Throwable {
+        cleanup();
+        super.finalize();
     }
 }

@@ -80,7 +80,6 @@ public class Zebra implements ScannerScaleInterface, IDcsSdkApiDelegate {
         scannerScale.cordova.getActivity().runOnUiThread(() -> {
             Log.d(LOG_TAG, "initialize called.");
             if (sdkHandler == null) {
-
                 handlerThread = new HandlerThread("handlerThread");
                 handlerThread.start();
                 handler = new Handler(handlerThread.getLooper());
@@ -101,7 +100,6 @@ public class Zebra implements ScannerScaleInterface, IDcsSdkApiDelegate {
             sdkHandler.dcssdkSubsribeForEvents(notificationsMask);
             Log.d(LOG_TAG, "SDKHandler subscribed for events with mask: " + notificationsMask);
         });
-        callbackContext.success();
     }
 
     public void startDiscovery(CallbackContext callbackContext) {
@@ -120,9 +118,9 @@ public class Zebra implements ScannerScaleInterface, IDcsSdkApiDelegate {
     }
 
     public void listen(CallbackContext callbackContext) {
-
         if(!isConnected()){
             callbackContext.error("Not connected to any scale");
+            return;  // Add return statement to prevent further execution
         }
 
         scannerScale.cordova.getActivity().runOnUiThread(() -> {
@@ -134,6 +132,10 @@ public class Zebra implements ScannerScaleInterface, IDcsSdkApiDelegate {
                 weightRunnable = new Runnable() {
                     @Override
                     public void run() {
+                        if (!listeningForWeight) {
+                            return;  // Stop if we're no longer listening
+                        }
+                        
                         StringBuilder sbOutXml = new StringBuilder();
                         boolean result = executeCommand(DCSSDKDefs.DCSSDK_COMMAND_OPCODE.DCSSDK_READ_WEIGHT, inXml, sbOutXml, currentConnectedScannerID);
                         if (result) {
@@ -146,32 +148,35 @@ public class Zebra implements ScannerScaleInterface, IDcsSdkApiDelegate {
                                     Double newWeight = readScaleDataJson.getDouble("weight");
                                     String newUnit = readScaleDataJson.getString("unit");
 
-                                    boolean weightChanged = lastWeight == null || Math.abs(lastWeight - newWeight) > TOLERANCE;
-                                    boolean unitChanged = !newUnit.equals(lastUnit);
-
-                                    
-                                    if (weightChanged || unitChanged) {
-                                        Log.d(LOG_TAG, "newWeight IS: "+newWeight.toString());
-                                        if(lastWeight != null){
-                                            Log.d(LOG_TAG, "lastWeight IS: "+lastWeight.toString());
-                                        }
-                                        Log.d(LOG_TAG, "newUnit IS: "+newUnit);
-                                        if(lastUnit != null){
-                                            Log.d(LOG_TAG, "lastUnit IS: "+lastUnit);
-                                        }
+                                    // Always send the first weight update
+                                    if (lastWeight == null) {
                                         lastWeight = newWeight;
                                         lastUnit = newUnit;
                                         sendWeightUpdate(readScaleDataJson);
                                     } else {
-                                        Log.d(LOG_TAG, "No change in weight");
+                                        // For subsequent updates, check for changes
+                                        boolean weightChanged = Math.abs(lastWeight - newWeight) > TOLERANCE;
+                                        boolean unitChanged = !newUnit.equals(lastUnit);
+                                        
+                                        if (weightChanged || unitChanged) {
+                                            Log.d(LOG_TAG, "Weight changed - newWeight: "+newWeight+", lastWeight: "+lastWeight);
+                                            Log.d(LOG_TAG, "Unit changed - newUnit: "+newUnit+", lastUnit: "+lastUnit);
+                                            lastWeight = newWeight;
+                                            lastUnit = newUnit;
+                                            sendWeightUpdate(readScaleDataJson);
+                                        } else {
+                                            Log.d(LOG_TAG, "No change in weight");
+                                        }
                                     }
                                 }
                             } catch (JSONException e) {
                                 Log.e(LOG_TAG, "JSONException occurred: " + e.getMessage(), e);
                             }
 
-                            // Polling interval
-                            handler.postDelayed(this, 1000); // 1 second
+                            // Schedule next poll only if still listening
+                            if (listeningForWeight) {
+                                handler.postDelayed(this, 500); // 1 second
+                            }
                         }
                     }
                 };
@@ -310,21 +315,121 @@ public class Zebra implements ScannerScaleInterface, IDcsSdkApiDelegate {
 
     @Override
     public void disconnect(CallbackContext callbackContext) {
-        Log.d(LOG_TAG, "disconnect called.");
-        if (sdkHandler != null) {
-            sdkHandler.dcssdkTerminateCommunicationSession(currentConnectedScannerID);
-            currentConnectedScannerID = -1;
-            listeningForWeight = false;
-            Log.d(LOG_TAG, "Disconnected from scanner.");
-        }
+        Log.d(LOG_TAG, "disconnect called");
+        cleanup();
         callbackContext.success();
     }
 
     private void stopWeightPolling() {
-        if (weightRunnable != null) {
+        if (handler != null && weightRunnable != null) {
             handler.removeCallbacks(weightRunnable);
+            weightRunnable = null;
         }
+    }
+
+    @Override
+    public void cleanup() {
+        Log.d(LOG_TAG, "Cleaning up Zebra resources");
+        
+        // Stop weight polling
+        stopWeightPolling();
+        
+        // Disconnect from scanner if connected
+        if (isConnected() && sdkHandler != null) {
+            try {
+                sdkHandler.dcssdkTerminateCommunicationSession(currentConnectedScannerID);
+            } catch (Exception e) {
+                Log.e(LOG_TAG, "Error terminating communication session", e);
+            }
+            currentConnectedScannerID = -1;
+        }
+
+        // Clean up SDK handler
+        if (sdkHandler != null) {
+            try {
+                int notificationsMask = DCSSDKDefs.DCSSDK_EVENT.DCSSDK_EVENT_SCANNER_APPEARANCE.value |
+                                      DCSSDKDefs.DCSSDK_EVENT.DCSSDK_EVENT_SCANNER_DISAPPEARANCE.value |
+                                      DCSSDKDefs.DCSSDK_EVENT.DCSSDK_EVENT_SESSION_ESTABLISHMENT.value |
+                                      DCSSDKDefs.DCSSDK_EVENT.DCSSDK_EVENT_SESSION_TERMINATION.value |
+                                      DCSSDKDefs.DCSSDK_EVENT.DCSSDK_EVENT_BARCODE.value;
+                sdkHandler.dcssdkUnsubsribeForEvents(notificationsMask);
+                sdkHandler.dcssdkSetDelegate(null);
+            } catch (Exception e) {
+                Log.e(LOG_TAG, "Error unsubscribing from events", e);
+            } finally {
+                sdkHandler = null;
+            }
+        }
+
+        // Clean up handler thread
+        if (handlerThread != null) {
+            try {
+                handlerThread.quit();
+            } catch (Exception e) {
+                Log.e(LOG_TAG, "Error quitting handler thread", e);
+            } finally {
+                handlerThread = null;
+                handler = null;
+            }
+        }
+
+        // Clean up executor service
+        if (executorService != null) {
+            try {
+                executorService.shutdown();
+            } catch (Exception e) {
+                Log.e(LOG_TAG, "Error shutting down executor service", e);
+            }
+        }
+
+        // Reset state
+        lastWeight = null;
+        lastUnit = null;
         listeningForWeight = false;
+        mSNAPIList.clear();
+        mScannerInfoList.clear();
+    }
+
+    @Override
+    public void onPause() {
+        Log.d(LOG_TAG, "onPause called");
+        // Stop weight polling
+        stopWeightPolling();
+        
+        // Pause SDK operations if connected
+        if (isConnected() && sdkHandler != null) {
+            try {
+                // Temporarily unsubscribe from events to pause operations
+                int notificationsMask = DCSSDKDefs.DCSSDK_EVENT.DCSSDK_EVENT_SCANNER_APPEARANCE.value |
+                                      DCSSDKDefs.DCSSDK_EVENT.DCSSDK_EVENT_SCANNER_DISAPPEARANCE.value |
+                                      DCSSDKDefs.DCSSDK_EVENT.DCSSDK_EVENT_SESSION_ESTABLISHMENT.value |
+                                      DCSSDKDefs.DCSSDK_EVENT.DCSSDK_EVENT_SESSION_TERMINATION.value |
+                                      DCSSDKDefs.DCSSDK_EVENT.DCSSDK_EVENT_BARCODE.value;
+                sdkHandler.dcssdkUnsubsribeForEvents(notificationsMask);
+            } catch (Exception e) {
+                Log.e(LOG_TAG, "Error pausing SDK operations", e);
+            }
+        }
+    }
+
+    @Override
+    public void onReset() {
+        Log.d(LOG_TAG, "onReset called");
+        // Perform full cleanup to reset all state
+        cleanup();
+        
+        // Reinitialize SDK if needed
+        if (sdkHandler == null) {
+            try {
+                handlerThread = new HandlerThread("handlerThread");
+                handlerThread.start();
+                handler = new Handler(handlerThread.getLooper());
+                sdkHandler = new SDKHandler(scannerScale.cordova.getActivity().getApplicationContext(), true);
+                sdkHandler.dcssdkSetDelegate(Zebra.this);
+            } catch (Exception e) {
+                Log.e(LOG_TAG, "Error reinitializing SDK after reset", e);
+            }
+        }
     }
 
     private String getScaleStatus(int status) {
@@ -407,7 +512,15 @@ public class Zebra implements ScannerScaleInterface, IDcsSdkApiDelegate {
     private void sendWeightUpdate(JSONObject weightJson) {
         Log.d(LOG_TAG, "sendWeightUpdate called with JSON: " + weightJson.toString());
         if (scannerScale != null) {
-            scannerScale.broadcastEvent(weightJson);
+            try {
+                Log.d(LOG_TAG, "Broadcasting weight update event");
+                scannerScale.broadcastEvent(weightJson);
+                Log.d(LOG_TAG, "Weight update event broadcasted successfully");
+            } catch (Exception e) {
+                Log.e(LOG_TAG, "Error broadcasting weight update event: " + e.getMessage(), e);
+            }
+        } else {
+            Log.e(LOG_TAG, "scannerScale is null, cannot broadcast weight update");
         }
     }
 

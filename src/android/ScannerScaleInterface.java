@@ -11,4 +11,7 @@ public interface ScannerScaleInterface {
     boolean isConnected();
     void listen(CallbackContext callbackContext);
     void stopListening(CallbackContext callbackContext);
+    void cleanup();
+    void onPause();
+    void onReset();
 }
