@@ -204,12 +204,21 @@ public class Zebra implements ScannerScaleInterface, IDcsSdkApiDelegate {
         scannerScale.cordova.getActivity().runOnUiThread(() -> {
             mScannerInfoList.clear();
             mSNAPIList.clear();
+            
+            // If already connected, return success with current scanner info
             if(isConnected()){
-                PluginResult pluginResult = new PluginResult(PluginResult.Status.NO_RESULT);
-                pluginResult.setKeepCallback(true);
-                callbackContext.sendPluginResult(pluginResult);
+                try {
+                    JSONObject result = new JSONObject();
+                    result.put("status", "already_connected");
+                    result.put("scanner_id", currentConnectedScannerID);
+                    callbackContext.success(result);
+                } catch (JSONException e) {
+                    Log.e(LOG_TAG, "Error creating already connected response", e);
+                    callbackContext.error("Error creating connection response");
+                }
                 return;
             }
+            
             sdkHandler.dcssdkGetAvailableScannersList(mScannerInfoList);
 
             for (DCSScannerInfo device : mScannerInfoList) {
@@ -226,27 +235,48 @@ public class Zebra implements ScannerScaleInterface, IDcsSdkApiDelegate {
                 boolean deviceIsActive = tempDevice.isActive();
                 Log.d(LOG_TAG, "device list size: "+deviceCount);
                 Log.d(LOG_TAG, "is active: "+deviceIsActive);
+                
+                boolean connectionSuccess = false;
+                
                 if (deviceCount == 1 && deviceIsActive) {
+                    // Device is already active
                     currentConnectedScannerID = tempDevice.getScannerID();
+                    connectionSuccess = true;
                 } else {
+                    // Try to connect to an inactive scanner
                     for (DCSScannerInfo scanner : mSNAPIList) {
                         if (!scanner.isActive()) {
                             Log.d(LOG_TAG, "Connecting to scanner ID: " + scanner.getScannerID());
-                            connectToScanner(scanner);
-                            break;
+                            connectionSuccess = connectToScannerSync(scanner);
+                            if (connectionSuccess) {
+                                break;
+                            }
                         }
                     }
                 }
+                
+                if (connectionSuccess) {
+                    try {
+                        JSONObject result = new JSONObject();
+                        result.put("status", "connected");
+                        result.put("scanner_id", currentConnectedScannerID);
+                        callbackContext.success(result);
+                    } catch (JSONException e) {
+                        Log.e(LOG_TAG, "Error creating connection success response", e);
+                        callbackContext.error("Error creating connection response");
+                    }
+                } else {
+                    callbackContext.error("Failed to connect to scanner");
+                }
             } else {
+                // No SNAPI devices found, need to show pairing barcode
                 getSnapiBarcode();
+                callbackContext.error("No scanner found. Please scan the pairing barcode.");
             }
-            PluginResult pluginResult = new PluginResult(PluginResult.Status.NO_RESULT);
-            pluginResult.setKeepCallback(true);
-            callbackContext.sendPluginResult(pluginResult);
         });
     }
 
-    private void connectToScanner(DCSScannerInfo scanner) {
+    private boolean connectToScannerSync(DCSScannerInfo scanner) {
         Log.d(LOG_TAG, "Connecting to scanner with ID: " + scanner.getScannerID());
         Callable<Boolean> callable = () -> {
             boolean result = sdkHandler.dcssdkEstablishCommunicationSession(scanner.getScannerID()) ==
@@ -264,12 +294,14 @@ public class Zebra implements ScannerScaleInterface, IDcsSdkApiDelegate {
         try {
             boolean result = future.get();
             if (result) {
-                sendConnectionUpdate(scanner, !scanner.isActive());
+                sendConnectionUpdate(scanner, true);
             } else {
                 Log.e(LOG_TAG, "Failed to connect to scanner");
             }
+            return result;
         } catch (InterruptedException | ExecutionException e) {
             Log.e(LOG_TAG, "Error connecting to scanner", e);
+            return false;
         }
     }
 
