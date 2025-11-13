@@ -59,16 +59,18 @@ public class Zebra implements ScannerScaleInterface, IDcsSdkApiDelegate {
     private Double lastWeight = null;
     private String lastUnit = null;
     private volatile boolean listeningForWeight = false;
+    private volatile boolean isConnecting = false;
     private static final double TOLERANCE = 0.0001;
 
     private ArrayList<DCSScannerInfo> mSNAPIList = new ArrayList<>();
     private ArrayList<DCSScannerInfo> mScannerInfoList = new ArrayList<>();
 
-    private final ExecutorService executorService = Executors.newSingleThreadExecutor();
+    private ExecutorService executorService;
     private ScannerScale scannerScale;
 
     public Zebra(ScannerScale scannerScale) {
         this.scannerScale = scannerScale;
+        this.executorService = Executors.newSingleThreadExecutor();
         Log.d(LOG_TAG, "Zebra initialized with ScannerScale.");
     }
 
@@ -99,6 +101,12 @@ public class Zebra implements ScannerScaleInterface, IDcsSdkApiDelegate {
 
             sdkHandler.dcssdkSubsribeForEvents(notificationsMask);
             Log.d(LOG_TAG, "SDKHandler subscribed for events with mask: " + notificationsMask);
+            
+            // Ensure executor service is available
+            if (executorService == null || executorService.isShutdown()) {
+                executorService = Executors.newSingleThreadExecutor();
+                Log.d(LOG_TAG, "ExecutorService initialized.");
+            }
         });
     }
 
@@ -202,9 +210,6 @@ public class Zebra implements ScannerScaleInterface, IDcsSdkApiDelegate {
             stopWeightPolling();
         }
         scannerScale.cordova.getActivity().runOnUiThread(() -> {
-            mScannerInfoList.clear();
-            mSNAPIList.clear();
-            
             // If already connected, return success with current scanner info
             if(isConnected()){
                 try {
@@ -217,6 +222,54 @@ public class Zebra implements ScannerScaleInterface, IDcsSdkApiDelegate {
                     callbackContext.error("Error creating connection response");
                 }
                 return;
+            }
+            
+            // If connection is already in progress, return early
+            if(isConnecting){
+                Log.d(LOG_TAG, "Connection already in progress, ignoring duplicate connect call");
+                try {
+                    JSONObject result = new JSONObject();
+                    result.put("status", "connecting");
+                    callbackContext.success(result);
+                } catch (JSONException e) {
+                    Log.e(LOG_TAG, "Error creating connecting response", e);
+                    callbackContext.error("Connection in progress");
+                }
+                return;
+            }
+            
+            // Set connecting flag
+            isConnecting = true;
+            
+            mScannerInfoList.clear();
+            mSNAPIList.clear();
+            
+            // Reinitialize SDK handler if it's null (e.g., after cleanup/disconnect)
+            if (sdkHandler == null) {
+                Log.d(LOG_TAG, "SDKHandler is null, reinitializing...");
+                handlerThread = new HandlerThread("handlerThread");
+                handlerThread.start();
+                handler = new Handler(handlerThread.getLooper());
+                
+                sdkHandler = new SDKHandler(scannerScale.cordova.getActivity().getApplicationContext(), true);
+                sdkHandler.dcssdkSetDelegate(Zebra.this);
+                sdkHandler.dcssdkEnableAvailableScannersDetection(true);
+                sdkHandler.dcssdkSetOperationalMode(DCSSDKDefs.DCSSDK_MODE.DCSSDK_OPMODE_SNAPI);
+                
+                int notificationsMask = DCSSDKDefs.DCSSDK_EVENT.DCSSDK_EVENT_SCANNER_APPEARANCE.value |
+                                        DCSSDKDefs.DCSSDK_EVENT.DCSSDK_EVENT_SCANNER_DISAPPEARANCE.value |
+                                        DCSSDKDefs.DCSSDK_EVENT.DCSSDK_EVENT_SESSION_ESTABLISHMENT.value |
+                                        DCSSDKDefs.DCSSDK_EVENT.DCSSDK_EVENT_SESSION_TERMINATION.value |
+                                        DCSSDKDefs.DCSSDK_EVENT.DCSSDK_EVENT_BARCODE.value;
+                
+                sdkHandler.dcssdkSubsribeForEvents(notificationsMask);
+                Log.d(LOG_TAG, "SDKHandler reinitialized successfully.");
+            }
+            
+            // Reinitialize executor service if it's shutdown (e.g., after cleanup/disconnect)
+            if (executorService == null || executorService.isShutdown()) {
+                Log.d(LOG_TAG, "ExecutorService is shutdown or null, reinitializing...");
+                executorService = Executors.newSingleThreadExecutor();
             }
             
             sdkHandler.dcssdkGetAvailableScannersList(mScannerInfoList);
@@ -264,12 +317,16 @@ public class Zebra implements ScannerScaleInterface, IDcsSdkApiDelegate {
                     } catch (JSONException e) {
                         Log.e(LOG_TAG, "Error creating connection success response", e);
                         callbackContext.error("Error creating connection response");
+                    } finally {
+                        isConnecting = false;
                     }
                 } else {
+                    isConnecting = false;
                     callbackContext.error("Failed to connect to scanner");
                 }
             } else {
                 // No SNAPI devices found, need to show pairing barcode
+                isConnecting = false;
                 getSnapiBarcode();
                 callbackContext.error("No scanner found. Please scan the pairing barcode.");
             }
@@ -418,6 +475,7 @@ public class Zebra implements ScannerScaleInterface, IDcsSdkApiDelegate {
         lastWeight = null;
         lastUnit = null;
         listeningForWeight = false;
+        isConnecting = false;
         mSNAPIList.clear();
         mScannerInfoList.clear();
     }
@@ -444,6 +502,24 @@ public class Zebra implements ScannerScaleInterface, IDcsSdkApiDelegate {
         }
     }
 
+    public void onResume() {
+        Log.d(LOG_TAG, "onResume called");
+        // Resubscribe to events if still connected
+        if (isConnected() && sdkHandler != null) {
+            try {
+                int notificationsMask = DCSSDKDefs.DCSSDK_EVENT.DCSSDK_EVENT_SCANNER_APPEARANCE.value |
+                                      DCSSDKDefs.DCSSDK_EVENT.DCSSDK_EVENT_SCANNER_DISAPPEARANCE.value |
+                                      DCSSDKDefs.DCSSDK_EVENT.DCSSDK_EVENT_SESSION_ESTABLISHMENT.value |
+                                      DCSSDKDefs.DCSSDK_EVENT.DCSSDK_EVENT_SESSION_TERMINATION.value |
+                                      DCSSDKDefs.DCSSDK_EVENT.DCSSDK_EVENT_BARCODE.value;
+                sdkHandler.dcssdkSubsribeForEvents(notificationsMask);
+                Log.d(LOG_TAG, "Resubscribed to scanner events on resume");
+            } catch (Exception e) {
+                Log.e(LOG_TAG, "Error resuming SDK operations", e);
+            }
+        }
+    }
+
     @Override
     public void onReset() {
         Log.d(LOG_TAG, "onReset called");
@@ -460,6 +536,16 @@ public class Zebra implements ScannerScaleInterface, IDcsSdkApiDelegate {
                 sdkHandler.dcssdkSetDelegate(Zebra.this);
             } catch (Exception e) {
                 Log.e(LOG_TAG, "Error reinitializing SDK after reset", e);
+            }
+        }
+        
+        // Reinitialize executor service if shutdown
+        if (executorService == null || executorService.isShutdown()) {
+            try {
+                executorService = Executors.newSingleThreadExecutor();
+                Log.d(LOG_TAG, "ExecutorService reinitialized after reset");
+            } catch (Exception e) {
+                Log.e(LOG_TAG, "Error reinitializing ExecutorService after reset", e);
             }
         }
     }
@@ -600,6 +686,7 @@ public class Zebra implements ScannerScaleInterface, IDcsSdkApiDelegate {
         if (currentConnectedScannerID == scannerID) {
             currentConnectedScannerID = -1;
             listeningForWeight = false;
+            isConnecting = false;
         }
     }
 

@@ -129,9 +129,32 @@ public class ScannerScale extends CordovaPlugin {
 
     @Override
     public void onPause(boolean multitasking) {
-        Log.d(LOG_TAG, "onPause called");
-        cleanup();
+        Log.d(LOG_TAG, "onPause called - pausing operations without disconnecting");
+        if (scannerScale != null) {
+            try {
+                scannerScale.onPause();
+            } catch (Exception e) {
+                Log.e(LOG_TAG, "Error during pause", e);
+            }
+        }
         super.onPause(multitasking);
+    }
+
+    @Override
+    public void onResume(boolean multitasking) {
+        Log.d(LOG_TAG, "onResume called - resuming operations");
+        super.onResume(multitasking);
+        if (scannerScale != null) {
+            try {
+                // Call onResume on Zebra to resubscribe to events
+                // Star doesn't need resume as it disconnects on pause
+                if (scannerScale instanceof Zebra) {
+                    ((Zebra) scannerScale).onResume();
+                }
+            } catch (Exception e) {
+                Log.e(LOG_TAG, "Error during resume", e);
+            }
+        }
     }
 
     private void cleanup() {
