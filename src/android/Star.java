@@ -39,6 +39,8 @@ public class Star implements ScannerScaleInterface {
     private String lastUnit = null;
     private JSONObject lastScaleDataJson = null;
     private volatile boolean listeningForWeight = false;
+    private volatile boolean connectCallbackSent = false;
+    private int connectGeneration = 0;
     private static final int CONNECTION_TIMEOUT_MS = 10000;
 
     public Star(ScannerScale scannerScale) {
@@ -114,6 +116,9 @@ public class Star implements ScannerScaleInterface {
                     return;
                 }
 
+                connectCallbackSent = false;
+                final int generation = ++connectGeneration;
+
                 Log.d(LOG_TAG, "Starting device connection to " + id);
                 ConnectionInfo connectionInfo = new ConnectionInfo.Builder()
                         .setBleInfo(id)
@@ -127,11 +132,13 @@ public class Star implements ScannerScaleInterface {
                 final Runnable timeoutRunnable = new Runnable() {
                     @Override
                     public void run() {
-                        if (!mScaleIsConnected) {
-                            Log.d(LOG_TAG, "Connection timeout. Failing callback.");
-                            callbackContext.error("Connection timeout.");
-                            cleanup();
+                        if (generation != connectGeneration || connectCallbackSent || mScaleIsConnected) {
+                            return;
                         }
+                        connectCallbackSent = true;
+                        Log.d(LOG_TAG, "Connection timeout. Failing callback.");
+                        callbackContext.error("Connection timeout.");
+                        cleanup();
                     }
                 };
 
@@ -141,15 +148,24 @@ public class Star implements ScannerScaleInterface {
                 mScale.connect(new ScaleCallback() {
                     @Override
                     public void onConnect(Scale scale, int status) {
-                        Log.d(LOG_TAG, "ScaleCallback onConnect");
+                        Log.d(LOG_TAG, "ScaleCallback onConnect status=" + status);
+                        // Star fires onConnect again with CONNECT_TIMEOUT when the
+                        // scan socket is cancelled right after a successful connect.
+                        // That second callback must not tear the live link down.
+                        if (generation != connectGeneration || connectCallbackSent || mScaleIsConnected) {
+                            Log.d(LOG_TAG, "Ignoring extra onConnect status " + getConnectionStatus(status));
+                            return;
+                        }
+                        connectCallbackSent = true;
                         timeoutHandler.removeCallbacks(timeoutRunnable);
-                        stopDiscovery();
                         if (status == Scale.CONNECT_SUCCESS) {
                             mScaleIsConnected = true;
+                            stopDiscovery();
                             mScale.updateOutputConditionSetting(ScaleOutputConditionSetting.ContinuousOutputAtStableTimes);
                             Log.d(LOG_TAG, "Connection successful, sending success callback.");
                             callbackContext.success();
                         } else {
+                            Log.d(LOG_TAG, "Connection failed with status: " + getConnectionStatus(status));
                             callbackContext.error("Connection failed with status: " + getConnectionStatus(status));
                             cleanup();
                         }
@@ -163,6 +179,10 @@ public class Star implements ScannerScaleInterface {
                     @Override
                     public void onDisconnect(Scale scale, int status) {
                         Log.d(LOG_TAG, "ScaleCallback onDisconnect");
+                        if (generation != connectGeneration || scale != mScale) {
+                            Log.d(LOG_TAG, "Ignoring stale onDisconnect");
+                            return;
+                        }
                         cleanup();
                         sendDisconnectionUpdate(scale, status);
                     }
@@ -211,12 +231,11 @@ public class Star implements ScannerScaleInterface {
             return;
         }
         listeningForWeight = true;
-        Log.d(LOG_TAG, "starting to listen" + lastScaleDataJson.toString());
         if (lastScaleDataJson != null) {
-            Log.d(LOG_TAG, " sending cached update " + lastScaleDataJson.toString());
+            Log.d(LOG_TAG, "starting to listen " + lastScaleDataJson.toString());
             sendWeightUpdate(lastScaleDataJson);
         } else {
-            Log.d(LOG_TAG, "No cached update");
+            Log.d(LOG_TAG, "starting to listen, no cached update");
         }
         callbackContext.success();
     }
