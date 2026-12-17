@@ -406,7 +406,14 @@ public class Zebra implements ScannerScaleInterface, IDcsSdkApiDelegate {
     public void disconnect(CallbackContext callbackContext) {
         Log.d(LOG_TAG, "disconnect called");
         cleanup();
-        callbackContext.success();
+        if (callbackContext == null) {
+            return;
+        }
+        try {
+            callbackContext.success();
+        } catch (Exception e) {
+            Log.e(LOG_TAG, "Error sending disconnect result", e);
+        }
     }
 
     private void stopWeightPolling() {

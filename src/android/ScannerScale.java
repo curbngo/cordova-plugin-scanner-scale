@@ -161,9 +161,6 @@ public class ScannerScale extends CordovaPlugin {
         Log.d(LOG_TAG, "Cleaning up resources");
         if (scannerScale != null) {
             try {
-                if (scannerScale.isConnected()) {
-                    scannerScale.disconnect(new CallbackContext("", null));
-                }
                 scannerScale.cleanup();
             } catch (Exception e) {
                 Log.e(LOG_TAG, "Error during cleanup", e);
